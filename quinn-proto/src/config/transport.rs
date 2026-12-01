@@ -1,9 +1,8 @@
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64 as Word;
 use std::{
     fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
 };
 #[cfg(feature = "qlog")]
 use std::{io, sync::Mutex, time::Instant};
@@ -472,16 +471,66 @@ impl TransportConfig {
 /// and gives it back when it is dropped.
 #[derive(Debug)]
 pub struct WindowBudget {
-    limit: AtomicU64,
-    used: AtomicU64,
+    limit: Word,
+    used: Word,
+}
+
+/// 32-bit MIPS and PowerPC have no 64-bit atomics; the budget is touched only when a receive
+/// window grows, so a lock costs little there.
+#[cfg(not(target_has_atomic = "64"))]
+#[derive(Debug)]
+struct Word(std::sync::Mutex<u64>);
+
+#[cfg(not(target_has_atomic = "64"))]
+impl Word {
+    fn new(value: u64) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    fn get(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn load(&self, _: Ordering) -> u64 {
+        *self.get()
+    }
+
+    fn store(&self, value: u64, _: Ordering) {
+        *self.get() = value;
+    }
+
+    fn compare_exchange_weak(
+        &self,
+        current: u64,
+        new: u64,
+        _: Ordering,
+        _: Ordering,
+    ) -> Result<u64, u64> {
+        let mut value = self.get();
+        if *value == current {
+            *value = new;
+            Ok(current)
+        } else {
+            Err(*value)
+        }
+    }
+
+    fn fetch_sub(&self, n: u64, _: Ordering) -> u64 {
+        let mut value = self.get();
+        let old = *value;
+        *value = old.wrapping_sub(n);
+        old
+    }
 }
 
 impl WindowBudget {
     /// A budget of `limit` bytes
     pub fn new(limit: u64) -> Self {
         Self {
-            limit: AtomicU64::new(limit),
-            used: AtomicU64::new(0),
+            limit: Word::new(limit),
+            used: Word::new(0),
         }
     }
 
