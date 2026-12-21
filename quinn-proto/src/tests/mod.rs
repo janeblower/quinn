@@ -1696,6 +1696,38 @@ fn migration() {
     );
 }
 
+#[test]
+fn rebinding_keeps_congestion_state_of_mapped_ipv4_peer() {
+    struct Counting(std::sync::atomic::AtomicUsize);
+    impl congestion::ControllerFactory for Counting {
+        fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn congestion::Controller> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(congestion::NewRenoConfig::default()).build(now, mtu)
+        }
+    }
+
+    let _guard = subscribe();
+    let builds = Arc::new(Counting(0.into()));
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(builds.clone());
+    let mut server = server_config();
+    server.transport_config(Arc::new(transport));
+    let mut pair = Pair::new(Default::default(), server);
+    let ip = Ipv4Addr::LOCALHOST.to_ipv6_mapped().into();
+    pair.client.addr = SocketAddr::new(ip, CLIENT_PORTS.lock().unwrap().next().unwrap());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    pair.client.addr = SocketAddr::new(ip, CLIENT_PORTS.lock().unwrap().next().unwrap());
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert_eq!(builds.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
