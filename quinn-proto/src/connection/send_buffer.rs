@@ -25,9 +25,11 @@ pub(super) struct SendBuffer {
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
-    /// Index in `unacked_segments` and stream offset of the segment `get` found last: data is
-    /// mostly sent in order, so lookups start there rather than walk the whole buffer
-    cursor: (usize, u64),
+    /// Segment `get` found last
+    ///
+    /// Data is mostly sent in order, so lookups start there rather than walk the whole buffer.
+    /// `ack` keeps its offset at or above the first unacknowledged offset.
+    cursor: Cursor,
 }
 
 impl SendBuffer {
@@ -61,35 +63,6 @@ impl SendBuffer {
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
             self.advance((prefix.end - prefix.start) as usize);
-        }
-    }
-
-    /// Drop `to_advance` bytes from the front of the unacknowledged data
-    fn advance(&mut self, mut to_advance: usize) {
-        self.unacked_len -= to_advance;
-        while to_advance > 0 {
-            let front = self
-                .unacked_segments
-                .front_mut()
-                .expect("Expected buffered data");
-
-            if front.len() <= to_advance {
-                to_advance -= front.len();
-                self.unacked_segments.pop_front();
-                self.front_trimmed = 0;
-                self.cursor.0 = self.cursor.0.saturating_sub(1);
-
-                if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                    self.unacked_segments.shrink_to_fit();
-                }
-            } else {
-                front.advance(to_advance);
-                self.front_trimmed += to_advance;
-                to_advance = 0;
-            }
-        }
-        if self.cursor.0 == 0 {
-            self.cursor.1 = self.offset - self.unacked_len as u64;
         }
     }
 
@@ -158,28 +131,65 @@ impl SendBuffer {
     /// retrieve more data.
     pub(super) fn get(&mut self, offsets: Range<u64>) -> &[u8] {
         let base_offset = self.offset - self.unacked_len as u64;
+        debug_assert!(
+            offsets.start >= base_offset,
+            "acknowledged data requested: {offsets:?}, base {base_offset}"
+        );
         if offsets.start < base_offset {
             return &[];
         }
 
-        let (mut index, mut segment_offset) = match self.cursor {
-            (index, offset) if offset >= base_offset && offset <= offsets.start => (index, offset),
-            _ => (0, base_offset),
+        // New data follows the segment found last; retransmits of earlier data walk from the front
+        let mut cursor = match self.cursor {
+            cursor if cursor.offset <= offsets.start => cursor,
+            _ => Cursor {
+                index: 0,
+                offset: base_offset,
+            },
         };
-        while let Some(segment) = self.unacked_segments.get(index) {
-            if offsets.start < segment_offset + segment.len() as u64 {
-                self.cursor = (index, segment_offset);
-                let segment = &self.unacked_segments[index];
-                let start = (offsets.start - segment_offset) as usize;
-                let end = (offsets.end - segment_offset) as usize;
+        while let Some(segment) = self.unacked_segments.get(cursor.index) {
+            if offsets.start < cursor.offset + segment.len() as u64 {
+                self.cursor = cursor;
+                let segment = &self.unacked_segments[cursor.index];
+                let start = (offsets.start - cursor.offset) as usize;
+                let end = (offsets.end - cursor.offset) as usize;
 
                 return &segment[start..end.min(segment.len())];
             }
-            segment_offset += segment.len() as u64;
-            index += 1;
+            cursor.offset += segment.len() as u64;
+            cursor.index += 1;
         }
 
         &[]
+    }
+
+    /// Drop `to_advance` bytes from the front of the unacknowledged data
+    fn advance(&mut self, mut to_advance: usize) {
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
+
+            if front.len() <= to_advance {
+                to_advance -= front.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
+                self.cursor.index = self.cursor.index.saturating_sub(1);
+
+                if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+                    self.unacked_segments.shrink_to_fit();
+                }
+            } else {
+                front.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
+            }
+        }
+        if self.cursor.index == 0 {
+            self.cursor.offset = self.offset - self.unacked_len as u64;
+        }
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
@@ -224,6 +234,15 @@ impl SendBuffer {
     pub(super) fn buffered(&self) -> u64 {
         (self.unacked_len + self.front_trimmed) as u64
     }
+}
+
+/// Position of a segment in `SendBuffer::unacked_segments`
+#[derive(Default, Debug, Clone, Copy)]
+struct Cursor {
+    /// Index in `unacked_segments`
+    index: usize,
+    /// Stream offset of the segment's first byte
+    offset: u64,
 }
 
 #[cfg(test)]
@@ -379,6 +398,28 @@ mod tests {
     }
 
     #[test]
+    fn get_across_acks_and_retransmits() {
+        let mut buf = SendBuffer::new();
+        for segment in [&b"abc"[..], b"def", b"ghi", b"jkl"] {
+            buf.write(segment.into());
+        }
+        assert_eq!(buf.poll_transmit(64), (0..12, true));
+
+        assert_eq!(buf.get(7..12), b"hi");
+        assert_eq!(buf.get(1..12), b"bc");
+        assert_eq!(buf.get(10..12), b"kl");
+
+        buf.ack(0..4);
+        assert_eq!(buf.get(10..12), b"kl");
+        assert_eq!(buf.get(4..12), b"ef");
+
+        buf.ack(4..10);
+        assert_eq!(buf.get(10..12), b"kl");
+        buf.ack(10..11);
+        assert_eq!(buf.get(11..12), b"l");
+    }
+
+    #[test]
     fn retransmit() {
         let mut buf = SendBuffer::new();
         const MSG: &[u8] = b"Hello, world with extra data!";
@@ -421,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn get_after_acks_and_lookups_out_of_order() {
+    fn ack_in_and_out_of_order() {
         let mut buf = SendBuffer::new();
         let data: Vec<u8> = (0..20_000u32).map(|n| (n * 7 % 251) as u8).collect();
         let mut written = 0;

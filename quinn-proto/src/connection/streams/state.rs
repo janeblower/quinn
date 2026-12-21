@@ -15,8 +15,7 @@ use super::{
     StreamHalf, ThinRetransmits,
 };
 use crate::{
-    Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt,
-    WindowBudget,
+    Dir, Duration, Instant, MAX_STREAM_COUNT, Side, StreamId, TransportError, VarInt, WindowBudget,
     coding::BufMutExt,
     connection::stats::FrameStats,
     frame::{self, FrameStruct, StreamMetaVec},
@@ -972,10 +971,19 @@ impl StreamsState {
         self.max_receive_window = receive_window;
         let mut expanded = false;
         if receive_window > self.receive_window {
-            self.local_max_data = self
-                .local_max_data
-                .saturating_add(receive_window - self.receive_window);
-            expanded = true;
+            // Growth first pays off any debt from an earlier shrink, which
+            // could not take back credit that had already been granted.
+            // Only growth beyond the debt grants new credit.
+            let growth = receive_window - self.receive_window;
+            if growth > self.receive_window_shrink_debt {
+                self.local_max_data = self
+                    .local_max_data
+                    .saturating_add(growth - self.receive_window_shrink_debt);
+                self.receive_window_shrink_debt = 0;
+                expanded = true;
+            } else {
+                self.receive_window_shrink_debt -= growth;
+            }
         } else {
             let diff = self.receive_window - receive_window;
             self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
@@ -1466,6 +1474,57 @@ mod tests {
             ShouldTransmit(false)
         );
         assert_eq!(client.data_recvd, 4096);
+    }
+
+    #[test]
+    fn duplicate_reset_with_used_receive_window() {
+        let mut client = StreamsState::new(
+            Side::Client,
+            128u32.into(),
+            128u32.into(),
+            1024 * 1024,
+            100u32.into(),
+            (1024 * 1024u32).into(),
+        );
+        let reset = |final_offset: u32| frame::ResetStream {
+            id: StreamId::new(Side::Server, Dir::Uni, 0),
+            error_code: 0u32.into(),
+            final_offset: final_offset.into(),
+        };
+        // The stream is reset before any of its data arrives. Its final size counts against the
+        // receive window, and is credited back at once, as none of it will be read.
+        let _ = client.received_reset(reset(60)).unwrap();
+        assert_eq!(client.data_recvd, 60);
+        assert_eq!(client.local_max_data, 160);
+
+        // Another stream uses most of the window
+        let _ = client
+            .received(
+                frame::Stream {
+                    id: StreamId::new(Side::Server, Dir::Uni, 1),
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 80]),
+                },
+                80,
+            )
+            .unwrap();
+        assert_eq!(client.data_recvd, 140);
+
+        // The same reset again, as loss recovery sends it, consumes nothing: the window doesn't
+        // need room for its final size a second time
+        assert_eq!(
+            client.received_reset(reset(60)).unwrap(),
+            ShouldTransmit(false)
+        );
+        assert_eq!(client.data_recvd, 140);
+        assert_eq!(client.local_max_data, 160);
+
+        // A reset with another final size is still an error
+        assert_eq!(
+            client.received_reset(reset(61)).unwrap_err().code,
+            TransportErrorCode::FINAL_SIZE_ERROR
+        );
     }
 
     #[test]
@@ -1979,6 +2038,82 @@ mod tests {
     }
 
     #[test]
+    fn stop_after_reset_flow_control() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let initial_max = client.local_max_data;
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: 0,
+                    fin: false,
+                    data: Bytes::from_static(&[0; 32]),
+                },
+                32,
+            )
+            .unwrap();
+        let _ = client
+            .received_reset(frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 48u32.into(),
+            })
+            .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 48);
+
+        let mut pending = Retransmits::default();
+        RecvStream {
+            id,
+            state: &mut client,
+            pending: &mut pending,
+        }
+        .stop(0u32.into())
+        .unwrap();
+        assert_eq!(client.local_max_data - initial_max, 48);
+    }
+
+    #[test]
+    fn final_size_below_received_data() {
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let stream_frame = |offset, len, fin| frame::Stream {
+            id,
+            offset,
+            fin,
+            data: Bytes::from_static(&[0; 16][..len]),
+        };
+        for stopped in [false, true] {
+            let mut client = make(Side::Client);
+            let _ = client.received(stream_frame(0, 10, false), 10).unwrap();
+            if stopped {
+                let mut pending = Retransmits::default();
+                RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                }
+                .stop(0u32.into())
+                .unwrap();
+            }
+            // The stream can't end before data that was already received
+            for (offset, len) in [(0, 0), (0, 5), (9, 0)] {
+                assert_eq!(
+                    client
+                        .received(stream_frame(offset, len, true), len)
+                        .unwrap_err()
+                        .code,
+                    TransportErrorCode::FINAL_SIZE_ERROR,
+                    "final size {} with 10 bytes received, stopped: {stopped}",
+                    offset + len as u64
+                );
+            }
+            // It can end where that data ends
+            let _ = client.received(stream_frame(10, 0, true), 0).unwrap();
+            assert_eq!(client.data_recvd, 10);
+        }
+    }
+
+    #[test]
     fn stream_limit_fixed() {
         let mut client = make(Side::Client);
         // Open streams 0-127
@@ -2213,7 +2348,7 @@ mod tests {
     }
 
     fn window(server: &mut StreamsState, id: StreamId) -> u64 {
-        open(server, id).window
+        open(server, id).receive_window
     }
 
     /// Announces the stream's credit and has the peer use all of it
@@ -2228,14 +2363,17 @@ mod tests {
     const RTT: Duration = Duration::from_millis(10);
 
     /// A stream's window grows only while the peer gets each window's worth read within about
-    /// two round trips; `step` is how long that takes
-    fn tuned_stream_window(step: Duration) -> u64 {
+    /// two round trips and the application did not set it; `step` is how long that takes
+    fn tuned_stream_window(step: Duration, set: bool) -> u64 {
         let mut server = make(Side::Server);
         server.start_windows((1024 * 1024u32).into(), (16 * 1024u32).into());
         let id = StreamId::new(Side::Client, Dir::Uni, 0);
         let mut now = Instant::now();
         server.clock = Some((now, RTT));
         receive(&mut server, id, 0, 16 * 1024);
+        if set {
+            let _ = open(&mut server, id).set_window(16 * 1024);
+        }
         for _ in 0..10 {
             now += step;
             server.clock = Some((now, RTT));
@@ -2247,12 +2385,26 @@ mod tests {
 
     #[test]
     fn stream_window_grows_while_it_holds_the_peer_back() {
-        assert_eq!(tuned_stream_window(Duration::from_millis(1)), 1024 * 1024);
+        assert_eq!(
+            tuned_stream_window(Duration::from_millis(1), false),
+            1024 * 1024
+        );
+    }
+
+    #[test]
+    fn stream_window_set_by_the_application_stays() {
+        assert_eq!(
+            tuned_stream_window(Duration::from_millis(1), true),
+            16 * 1024
+        );
     }
 
     #[test]
     fn stream_window_stays_while_the_path_needs_no_more() {
-        assert_eq!(tuned_stream_window(Duration::from_millis(100)), 16 * 1024);
+        assert_eq!(
+            tuned_stream_window(Duration::from_millis(100), false),
+            16 * 1024
+        );
     }
 
     #[test]
@@ -2306,7 +2458,12 @@ mod tests {
         let now = Instant::now();
         server.clock = Some((now, RTT));
         for i in 0..4 {
-            receive(server, StreamId::new(Side::Client, Dir::Uni, i), 0, 4 * 1024);
+            receive(
+                server,
+                StreamId::new(Side::Client, Dir::Uni, i),
+                0,
+                4 * 1024,
+            );
         }
         server.clock = Some((now + Duration::from_millis(1), RTT));
         let _ = server.add_read_credits(16 * 1024);
@@ -2328,7 +2485,11 @@ mod tests {
 
         let mut second = start(&budget);
         grow_connection_window(&mut second);
-        assert_eq!(second.receive_window, 24 * 1024, "second, from what is left");
+        assert_eq!(
+            second.receive_window,
+            24 * 1024,
+            "second, from what is left"
+        );
         assert_eq!(second.local_max_data, 24 * 1024 + 16 * 1024);
         assert_eq!(budget.used(), 24 * 1024);
 
@@ -2406,6 +2567,29 @@ mod tests {
         assert_eq!(server.receive_window_shrink_debt, 0);
         assert_eq!(server.local_max_data, expected_local_max_data);
         assert!(should_transmit.should_transmit());
+    }
+
+    #[test]
+    fn shrink_then_expand_receive_window() {
+        let mut server = make(Side::Server);
+        let initial_window = server.receive_window;
+        let initial_max_data = server.local_max_data;
+
+        // Shrinking and then growing back to the original window, with nothing
+        // read in between, must not grant any extra credit.
+        for _ in 0..3 {
+            assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+            assert!(!server.set_receive_window(initial_window.try_into().unwrap()));
+            assert_eq!(server.receive_window, initial_window);
+            assert_eq!(server.local_max_data, initial_max_data);
+            assert_eq!(server.receive_window_shrink_debt, 0);
+        }
+
+        // Growing past the original window only grants the amount beyond it.
+        assert!(!server.set_receive_window((initial_window / 2).try_into().unwrap()));
+        assert!(server.set_receive_window((initial_window * 2).try_into().unwrap()));
+        assert_eq!(server.local_max_data, initial_max_data + initial_window);
+        assert_eq!(server.receive_window_shrink_debt, 0);
     }
 
     #[test]
