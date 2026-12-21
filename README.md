@@ -9,6 +9,17 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE-MIT)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE-APACHE)
 
+> **This is a fork.** Branch `ours/0.11.12` is quinn's `0.11.x` line (release 0.11.12 /
+> quinn-proto 0.11.19 / quinn-udp 0.5.16, plus upstream's unreleased fixes merged in) with
+> changes made for [ours](https://github.com/janeblower/ours): receive windows that grow from a
+> smaller start within a shared budget, settable BBR gains, a Chrome-like first flight (initial
+> packet number, CRYPTO scrambling, one packet per datagram, Handshake ACKs alone, packet number
+> length), 32/8 datagrams per send/receive call, path state kept on rebinding of mapped IPv4
+> addresses and a fix for GSO batches opened by a small datagram. The files changed from upstream
+> are the ones `git diff --stat upstream/0.11.x...ours/0.11.12` lists; they carry these
+> modifications under the original MIT/Apache-2.0 terms. This fork is not published to crates.io
+> and is not supported by the quinn maintainers; report problems with it to the ours project.
+
 Quinn is a pure-Rust, async-compatible implementation of the IETF [QUIC][quic] transport protocol.
 The project was founded by [Dirkjan Ochtman](https://github.com/djc) and
 [Benjamin Saunders](https://github.com/Ralith) as a side project in 2018, and has seen more than
