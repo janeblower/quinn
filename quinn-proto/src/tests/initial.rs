@@ -273,3 +273,30 @@ fn long_header_packet_numbers_can_be_sized_by_a_window() {
             .all(|sent| sent.space != SpaceId::Initial || sent.number_len == 1)
     );
 }
+
+#[test]
+fn a_small_first_datagram_ends_the_batch() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.coalesce_packets(false);
+    transport.handshake_acks_alone(true);
+    let transport = Arc::new(transport);
+    let mut server = server_config();
+    server.transport_config(transport.clone());
+    let mut config = ClientConfig::new(Arc::new(client_crypto()));
+    config.transport_config(transport);
+    let mut pair = Pair::new(Default::default(), server);
+    let client_ch = pair.begin_connect(config);
+    pair.drive_client();
+    pair.drive_server();
+    // The server's flight arriving a datagram at a time has the client's last Handshake ACK,
+    // sent alone and unpadded, open a batch that its Finished must not join.
+    let flight = mem::take(&mut pair.client.inbound);
+    assert!(flight.len() > 1, "{} datagrams", flight.len());
+    for datagram in flight {
+        pair.client.inbound.push_back(datagram);
+        pair.drive_client();
+    }
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+}
