@@ -419,3 +419,76 @@ fn quic_go_pads_a_server_s_initial_packet() {
         initial.frames
     );
 }
+
+/// Connects with quic-go's profile on both ends, losing the datagrams `lost` picks by the side that
+/// sent them (`true` for the server) and their index on it, and returns whether both ends finished
+/// the handshake.
+fn quic_go_handshake_losing(lost: impl Fn(bool, usize) -> bool) -> bool {
+    let _guard = subscribe();
+    let alpn = vec![b"h3".to_vec()];
+    let mut server_config =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
+    server_config.transport_config(Arc::new(quic_go()));
+    let mut pair = Pair::new(Default::default(), server_config);
+    let mut config = ClientConfig::new(Arc::new(client_crypto_with_alpn(alpn)));
+    config.transport_config(Arc::new(quic_go()));
+    let client_ch = pair.begin_connect(config);
+    let mut sent = [0, 0];
+    for _ in 0..200 {
+        pair.client.drive(pair.time, pair.server.addr);
+        for (_, buffer) in pair.client.outbound.drain(..).collect::<Vec<_>>() {
+            sent[0] += 1;
+            if !lost(false, sent[0] - 1) {
+                let at = pair.time + pair.latency;
+                pair.server
+                    .inbound
+                    .push_back((at, None, buffer.as_ref().into()));
+            }
+        }
+        pair.server.drive(pair.time, pair.client.addr);
+        for (_, buffer) in pair.server.outbound.drain(..).collect::<Vec<_>>() {
+            sent[1] += 1;
+            if !lost(true, sent[1] - 1) {
+                let at = pair.time + pair.latency;
+                pair.client
+                    .inbound
+                    .push_back((at, None, buffer.as_ref().into()));
+            }
+        }
+        let server_done = pair
+            .server
+            .connections
+            .values()
+            .any(|conn| !conn.is_handshaking());
+        if server_done && !pair.client_conn_mut(client_ch).is_handshaking() {
+            return true;
+        }
+        if pair.client_conn_mut(client_ch).is_closed() {
+            return false;
+        }
+        match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+            Some(time) => pair.time = pair.time.max(time),
+            None => return false,
+        }
+    }
+    false
+}
+
+#[test]
+fn quic_go_survives_a_lost_server_first_flight() {
+    assert!(quic_go_handshake_losing(|server, i| server && i == 0));
+    assert!(quic_go_handshake_losing(|server, i| server && i < 3));
+}
+
+#[test]
+fn quic_go_survives_a_lost_client_first_flight() {
+    assert!(quic_go_handshake_losing(|server, i| !server && i == 0));
+    assert!(quic_go_handshake_losing(|server, i| !server && i < 2));
+}
+
+#[test]
+fn quic_go_survives_lost_handshake_packets() {
+    assert!(quic_go_handshake_losing(|server, i| server && i == 1));
+    assert!(quic_go_handshake_losing(|server, i| !server && i == 1));
+    assert!(quic_go_handshake_losing(|_, i| i % 3 == 1));
+}

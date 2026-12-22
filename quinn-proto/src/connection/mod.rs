@@ -3305,8 +3305,13 @@ impl Connection {
             self.stats.frame_tx.immediate_ack += 1;
         }
 
-        // ACK
-        if space.pending_acks.can_send() {
+        // ACK; quic-go bundles one ahead of CRYPTO frames, never after them
+        let bundled = self.config.quic_go
+            && space_id != SpaceId::Data
+            && !space.pending.crypto.is_empty()
+            && self.next_bundled_ack_time.is_some_and(|time| time <= now)
+            && space.pending_acks.can_send_with_other_frames();
+        if space.pending_acks.can_send() || bundled {
             Self::try_populate_acks(
                 now,
                 self.receiving_ecn,
@@ -3599,6 +3604,7 @@ impl Connection {
         let any_frames_sent = buf.len() > pre_payload_len;
         if any_frames_sent
             && sent.largest_acked.is_none()
+            && (space_id == SpaceId::Data || !self.config.quic_go)
             && self.next_bundled_ack_time.is_some_and(|time| time <= now)
             && space.pending_acks.can_send_with_other_frames()
         {
