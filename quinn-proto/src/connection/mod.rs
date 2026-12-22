@@ -3948,12 +3948,6 @@ impl Connection {
         self.path.current_mtu()
     }
 
-    /// Size of non-frame data for a 1-RTT packet
-    ///
-    /// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
-    /// frames. Changes if the length of the remote connection ID changes, which is expected to be
-    /// rare. If `pn` is specified, may additionally change unpredictably due to variations in
-    /// latency and packet loss.
     /// Seals a held Initial packet with the padding that takes its datagram, which starts at
     /// `datagram_start` and ends at the end of `buf`, to `target` bytes
     fn seal_initial(
@@ -3980,6 +3974,12 @@ impl Connection {
         buf.extend_from_slice(&rest);
     }
 
+    /// Size of non-frame data for a 1-RTT packet
+    ///
+    /// Quantifies space consumed by the QUIC header and AEAD tag. All other bytes in a packet are
+    /// frames. Changes if the length of the remote connection ID changes, which is expected to be
+    /// rare. If `pn` is specified, may additionally change unpredictably due to variations in
+    /// latency and packet loss.
     fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
         let pn_len = match pn {
             Some(pn) => {
