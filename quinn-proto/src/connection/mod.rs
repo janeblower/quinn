@@ -2118,7 +2118,7 @@ impl Connection {
             false,
         );
 
-        self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+        self.process_decrypted_packet(now, remote, Some(packet_number), &mut packet.into())?;
         self.finish_packet(now, remote, Ok(()), false, false);
         if let Some(data) = remaining {
             self.handle_coalesced(now, remote, ecn, data);
@@ -2357,7 +2357,7 @@ impl Connection {
         now: Instant,
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
-        packet: Option<Packet>,
+        mut packet: Option<Packet>,
         stateless_reset: bool,
     ) {
         self.stats.udp_rx.ios += 1;
@@ -2381,9 +2381,7 @@ impl Connection {
 
         let decrypted = match packet {
             None => Err(None),
-            Some(mut packet) => self
-                .decrypt_packet(now, &mut packet)
-                .map(move |number| (packet, number)),
+            Some(ref mut packet) => self.decrypt_packet(now, packet),
         };
         let result = match decrypted {
             _ if stateless_reset => {
@@ -2410,7 +2408,10 @@ impl Connection {
                     return;
                 }
             }
-            Ok((packet, number)) => {
+            Ok(number) => {
+                let Some(packet) = packet.as_mut() else {
+                    unreachable!("only a decoded packet is decrypted");
+                };
                 let span = match number {
                     Some(pn) => trace_span!("recv", space = ?packet.header.space(), pn),
                     None => trace_span!("recv", space = ?packet.header.space()),
@@ -2453,7 +2454,7 @@ impl Connection {
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
         number: Option<u64>,
-        packet: Packet,
+        packet: &mut Packet,
     ) -> Result<(), ConnectionError> {
         if !self.state.is_closed() {
             let spin = match packet.header {
@@ -2533,7 +2534,7 @@ impl Connection {
         now: Instant,
         remote: SocketAddr,
         number: Option<u64>,
-        packet: Packet,
+        packet: &mut Packet,
     ) -> Result<(), ConnectionError> {
         let state = match self.state {
             State::Established => {
@@ -2547,7 +2548,7 @@ impl Connection {
                 return Ok(());
             }
             State::Closed(_) => {
-                for result in frame::Iter::new(packet.payload.freeze())? {
+                for result in frame::Iter::new(mem::take(&mut packet.payload).freeze())? {
                     let frame = match result {
                         Ok(frame) => frame,
                         Err(err) => {
@@ -2639,7 +2640,7 @@ impl Connection {
                 let ConnectionSide::Client { ref mut token, .. } = self.side else {
                     unreachable!("we already short-circuited if we're server");
                 };
-                *token = packet.payload.freeze().split_to(token_len);
+                *token = mem::take(&mut packet.payload).freeze().split_to(token_len);
                 self.state = State::Handshake(state::Handshake {
                     expected_token: Bytes::new(),
                     rem_cid_set: false,
@@ -2794,12 +2795,12 @@ impl Connection {
     fn process_early_payload(
         &mut self,
         now: Instant,
-        packet: Packet,
+        packet: &mut Packet,
     ) -> Result<(), TransportError> {
         debug_assert_ne!(packet.header.space(), SpaceId::Data);
         let payload_len = packet.payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(packet.payload.freeze())? {
+        for result in frame::Iter::new(mem::take(&mut packet.payload).freeze())? {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2850,9 +2851,9 @@ impl Connection {
         now: Instant,
         remote: SocketAddr,
         number: u64,
-        packet: Packet,
+        packet: &mut Packet,
     ) -> Result<(), TransportError> {
-        let payload = packet.payload.freeze();
+        let payload = mem::take(&mut packet.payload).freeze();
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
