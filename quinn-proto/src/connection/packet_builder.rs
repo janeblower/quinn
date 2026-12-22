@@ -99,6 +99,9 @@ impl PacketBuilder {
                     window / packet as u64,
                 )
             }
+            _ if conn.config.quic_go => {
+                PacketNumber::new_quic_go(exact_number, space.largest_acked_packet.unwrap_or(0))
+            }
             _ => PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0)),
         };
         let header = match space_id {
@@ -248,8 +251,13 @@ impl PacketBuilder {
             }
             _ => false,
         };
+        let laid_out = space_id == SpaceId::Initial && conn.config.quic_go;
+        let padding = self.min_size.saturating_sub(buffer.len());
+        if laid_out {
+            super::quic_go::lay_out(buffer, crypto, padding, &mut conn.rng);
+        }
         let (size, padded) = self.finish(conn, now, buffer);
-        let padded = padded || scrambled;
+        let padded = padded || scrambled || (laid_out && padding > 0);
         let sent = match sent {
             Some(sent) => sent,
             None => return,

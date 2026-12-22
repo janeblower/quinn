@@ -63,6 +63,7 @@ pub struct TransportConfig {
     pub(crate) handshake_acks_alone: bool,
     pub(crate) chaos_protection: bool,
     pub(crate) packet_number_window: Option<u64>,
+    pub(crate) quic_go: bool,
 
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 
@@ -423,6 +424,20 @@ impl TransportConfig {
         self
     }
 
+    /// Whether transport parameters and handshake packets are laid out as quic-go lays them out
+    ///
+    /// Transport parameters go in quic-go's order, a reserved one of its kind first, the integer
+    /// ones even at their defaults, without the greased QUIC bit and `min_ack_delay`, with a
+    /// `max_ack_delay` of 26 ms and an `active_connection_id_limit` of 4. Initial packets carry
+    /// their padding after the ACK frame and their other frames in a random order, a datagram's
+    /// padding going into its Initial packet; a client's ClientHello leaves the second half of
+    /// the server name for after the rest. Packet numbers take two bytes at least, and no packet
+    /// joins a datagram with less than 128 bytes left. Defaults to false.
+    pub fn quic_go(&mut self, value: bool) -> &mut Self {
+        self.quic_go = value;
+        self
+    }
+
     /// How to construct new `congestion::Controller`s
     ///
     /// Typically the refcounted configuration of a `congestion::Controller`,
@@ -619,6 +634,7 @@ impl Default for TransportConfig {
             handshake_acks_alone: false,
             chaos_protection: false,
             packet_number_window: None,
+            quic_go: false,
 
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
 
@@ -663,6 +679,7 @@ impl fmt::Debug for TransportConfig {
             handshake_acks_alone,
             chaos_protection,
             packet_number_window,
+            quic_go,
             congestion_controller_factory: _,
             enable_segmentation_offload,
             qlog_sink,
@@ -704,6 +721,7 @@ impl fmt::Debug for TransportConfig {
             .field("handshake_acks_alone", handshake_acks_alone)
             .field("chaos_protection", chaos_protection)
             .field("packet_number_window", packet_number_window)
+            .field("quic_go", quic_go)
             // congestion_controller_factory not debug
             .field("enable_segmentation_offload", enable_segmentation_offload);
         if cfg!(feature = "qlog") {

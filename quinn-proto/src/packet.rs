@@ -702,6 +702,14 @@ impl PacketNumber {
         }
     }
 
+    /// As [`Self::new`], at least two bytes long, as quic-go sizes them
+    pub(crate) fn new_quic_go(n: u64, largest_acked: u64) -> Self {
+        match Self::new(n, largest_acked) {
+            Self::U8(_) => Self::U16(n as u16),
+            number => number,
+        }
+    }
+
     /// The length Chromium gives packet number `n`: room for four times the larger of the
     /// unacknowledged packets and `window`, in packets, and never three bytes
     pub(crate) fn for_window(n: u64, largest_acked: Option<u64>, window: u64) -> Self {

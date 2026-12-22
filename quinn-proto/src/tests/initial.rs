@@ -1,5 +1,7 @@
 //! How a client lays out its first flight: packet numbers, packets per datagram, CRYPTO data.
 
+use std::ops::Not;
+
 use super::*;
 use crate::{
     FixedLengthConnectionIdParser,
@@ -15,6 +17,9 @@ struct Sent {
     number: Option<u64>,
     number_len: usize,
     frames: Vec<Frame>,
+    /// The length of the packet and of the datagram it came in
+    len: usize,
+    datagram: usize,
 }
 
 /// Connects with `transport` on the client and returns the client's datagrams up to the end of
@@ -25,22 +30,51 @@ fn handshake(transport: TransportConfig) -> Vec<Vec<Sent>> {
 
 /// [`handshake`], the client offering `alpn`, which the server takes.
 fn handshake_offering(transport: TransportConfig, alpn: Vec<Vec<u8>>) -> Vec<Vec<Sent>> {
+    exchange(transport, None, alpn).0
+}
+
+/// Connects with `transport` on the client, and on the server too if `server`, and returns the
+/// datagrams each side sent up to the end of the handshake, each as its packets.
+fn exchange(
+    transport: TransportConfig,
+    server: Option<TransportConfig>,
+    alpn: Vec<Vec<u8>>,
+) -> (Vec<Vec<Sent>>, Vec<Vec<Sent>>) {
     let _guard = subscribe();
-    let server = ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
-    let mut pair = Pair::new(Default::default(), server);
+    let mut server_config =
+        ServerConfig::with_crypto(Arc::new(server_crypto_with_alpn(alpn.clone())));
+    if let Some(server) = server {
+        server_config.transport_config(Arc::new(server));
+    }
+    let mut pair = Pair::new(Default::default(), server_config);
     let mut config = ClientConfig::new(Arc::new(client_crypto_with_alpn(alpn)));
     config.transport_config(Arc::new(transport));
     let client_ch = pair.begin_connect(config);
-    let mut datagrams = Vec::new();
+    let (mut client, mut server) = (Vec::new(), Vec::new());
     for _ in 0..100 {
         pair.client.drive(pair.time, pair.server.addr);
-        datagrams.extend(
+        client.extend(
             pair.client
                 .outbound
                 .iter()
                 .map(|(_, contents)| contents.clone()),
         );
-        if !pair.step() {
+        pair.drive_client();
+        pair.server.drive(pair.time, pair.client.addr);
+        server.extend(
+            pair.server
+                .outbound
+                .iter()
+                .map(|(_, contents)| contents.clone()),
+        );
+        pair.drive_server();
+        let wakeup = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup());
+        match wakeup {
+            _ if pair.client.inbound.is_empty().not() => {}
+            Some(time) => pair.time = pair.time.max(time),
+            None => break,
+        }
+        if pair.client_conn_mut(client_ch).is_handshaking().not() && server.len() > 2 {
             break;
         }
     }
@@ -49,7 +83,7 @@ fn handshake_offering(transport: TransportConfig, alpn: Vec<Vec<u8>>) -> Vec<Vec
         "handshake did not complete"
     );
     let original_dst_cid = *PartialDecode::new(
-        BytesMut::from(&datagrams[0][..]),
+        BytesMut::from(&client[0][..]),
         &FixedLengthConnectionIdParser::new(0),
         &[1],
         false,
@@ -58,16 +92,29 @@ fn handshake_offering(transport: TransportConfig, alpn: Vec<Vec<u8>>) -> Vec<Vec
     .0
     .dst_cid();
     let keys = server_crypto().initial_keys(1, &original_dst_cid).unwrap();
+    (
+        decode(client, &*keys.header.remote, &*keys.packet.remote),
+        decode(server, &*keys.header.local, &*keys.packet.local),
+    )
+}
+
+fn decode(
+    datagrams: Vec<Bytes>,
+    header_key: &dyn crate::crypto::HeaderKey,
+    packet_key: &dyn crate::crypto::PacketKey,
+) -> Vec<Vec<Sent>> {
     datagrams
         .into_iter()
         .map(|datagram| {
             let mut packets = Vec::new();
             let mut rest = Some(BytesMut::from(&datagram[..]));
             while let Some(bytes) = rest.take() {
+                let len = bytes.len();
                 let (partial, next) =
                     PartialDecode::new(bytes, &FixedLengthConnectionIdParser::new(8), &[1], true)
                         .unwrap();
                 rest = next;
+                let len = len - rest.as_ref().map_or(0, |rest| rest.len());
                 let Some(space) = partial.space() else {
                     continue;
                 };
@@ -77,16 +124,17 @@ fn handshake_offering(transport: TransportConfig, alpn: Vec<Vec<u8>>) -> Vec<Vec
                         number: None,
                         number_len: 0,
                         frames: Vec::new(),
+                        len,
+                        datagram: datagram.len(),
                     });
                     continue;
                 }
-                let mut packet = partial.finish(Some(&*keys.header.remote)).unwrap();
+                let mut packet = partial.finish(Some(header_key)).unwrap();
                 let Header::Initial(header) = &packet.header else {
                     unreachable!()
                 };
                 let number = header.number.expand(0);
-                keys.packet
-                    .remote
+                packet_key
                     .decrypt(number, &packet.header_data, &mut packet.payload)
                     .unwrap();
                 let frames = frame::Iter::new(packet.payload.freeze())
@@ -98,6 +146,8 @@ fn handshake_offering(transport: TransportConfig, alpn: Vec<Vec<u8>>) -> Vec<Vec
                     number: Some(number),
                     number_len: header.number.len(),
                     frames,
+                    len,
+                    datagram: datagram.len(),
                 });
             }
             packets
@@ -299,4 +349,73 @@ fn a_small_first_datagram_ends_the_batch() {
     }
     pair.drive();
     assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+}
+
+fn quic_go() -> TransportConfig {
+    let mut transport = TransportConfig::default();
+    transport.quic_go(true);
+    transport.initial_mtu(1280);
+    transport.min_mtu(1280);
+    transport
+}
+
+#[test]
+fn quic_go_lays_out_a_client_s_initial_packets() {
+    let datagrams = handshake(quic_go());
+    let first = &datagrams[0][0];
+    assert_eq!(
+        (first.space, first.number, first.number_len),
+        (SpaceId::Initial, Some(0), 2)
+    );
+    assert_eq!(first.datagram, 1280);
+    assert!(
+        matches!(first.frames[0], Frame::Padding),
+        "{:?}",
+        first.frames
+    );
+    // The hello of `localhost`, its second half after the rest.
+    let mut crypto = layout(first).0;
+    crypto.sort();
+    assert!((2..=3).contains(&crypto.len()), "{crypto:?}");
+    assert_eq!(crypto[0].0, 0);
+    assert_eq!(crypto[1].1, 5, "{crypto:?}");
+    assert!(covered(&datagrams) > 200);
+
+    // Initial ACK, Handshake and 1-RTT in one datagram, the padding in the Initial packet.
+    let coalesced = datagrams
+        .iter()
+        .find(|packets| packets.len() > 1 && packets[0].space == SpaceId::Initial)
+        .expect("an Initial packet in front of others");
+    let initial = &coalesced[0];
+    assert_eq!(initial.datagram, 1280);
+    assert!(
+        matches!(initial.frames[..], [Frame::Ack(_), Frame::Padding]),
+        "{:?}",
+        initial.frames
+    );
+    assert!(coalesced[1..].iter().map(|sent| sent.len).sum::<usize>() < 200);
+
+    let plain = handshake(TransportConfig::default());
+    assert!(plain.iter().flatten().all(|sent| sent.number_len != 2));
+}
+
+#[test]
+fn quic_go_pads_a_server_s_initial_packet() {
+    let alpn = vec![b"h3".to_vec()];
+    let (_, server) = exchange(quic_go(), Some(quic_go()), alpn);
+    let initial = &server[0][0];
+    assert_eq!(
+        (initial.number, initial.number_len),
+        (Some(0), 2),
+        "{server:?}"
+    );
+    assert_eq!(initial.datagram, 1280);
+    assert!(
+        matches!(
+            initial.frames[..],
+            [Frame::Ack(_), Frame::Padding, Frame::Crypto(_)]
+        ),
+        "{:?}",
+        initial.frames
+    );
 }

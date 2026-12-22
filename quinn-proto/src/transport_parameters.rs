@@ -110,6 +110,8 @@ macro_rules! make_struct {
             /// This field is initialized only for outgoing `TransportParameters` instances and
             /// is set to `None` for `TransportParameters` received from a peer.
             pub(crate) write_order: Option<[u8; TransportParameterId::SUPPORTED.len()]>,
+            /// Whether the integer parameters are written at their defaults too, as quic-go does
+            pub(crate) quic_go: bool,
         }
 
         // We deliberately don't implement the `Default` trait, since that would be public, and
@@ -133,6 +135,7 @@ macro_rules! make_struct {
                     preferred_address: None,
                     grease_transport_parameter: None,
                     write_order: None,
+                    quic_go: false,
                 }
             }
         }
@@ -151,7 +154,7 @@ impl TransportParameters {
         rng: &mut impl Rng,
     ) -> Self {
         let (receive_window, stream_receive_window) = config.initial_windows();
-        Self {
+        let params = Self {
             initial_src_cid: Some(initial_src_cid),
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
@@ -182,6 +185,63 @@ impl TransportParameters {
                 order
             }),
             ..Self::default()
+        };
+        match config.quic_go {
+            true => params.like_quic_go(rng),
+            false => params,
+        }
+    }
+
+    /// What quic-go's `TransportParameters.Marshal` sends in place of these
+    fn like_quic_go(self, rng: &mut impl Rng) -> Self {
+        use TransportParameterId as Id;
+        const ORDER: [Id; 19] = [
+            Id::ReservedTransportParameter,
+            Id::InitialMaxStreamDataBidiLocal,
+            Id::InitialMaxStreamDataBidiRemote,
+            Id::InitialMaxStreamDataUni,
+            Id::InitialMaxData,
+            Id::InitialMaxStreamsBidi,
+            Id::InitialMaxStreamsUni,
+            Id::MaxIdleTimeout,
+            Id::MaxUdpPayloadSize,
+            Id::MaxAckDelay,
+            Id::AckDelayExponent,
+            Id::DisableActiveMigration,
+            Id::StatelessResetToken,
+            Id::OriginalDestinationConnectionId,
+            Id::PreferredAddress,
+            Id::ActiveConnectionIdLimit,
+            Id::InitialSourceConnectionId,
+            Id::RetrySourceConnectionId,
+            Id::MaxDatagramFrameSize,
+        ];
+        let mut write_order = [0; Id::SUPPORTED.len()];
+        let rest = Id::SUPPORTED.iter().filter(|id| !ORDER.contains(id));
+        for (slot, id) in write_order.iter_mut().zip(ORDER.iter().chain(rest)) {
+            *slot = Id::SUPPORTED.iter().position(|x| x == id).unwrap() as u8;
+        }
+        let payload_len = rng.random_range(0..ReservedTransportParameter::MAX_PAYLOAD_LEN);
+        let mut payload = [0; ReservedTransportParameter::MAX_PAYLOAD_LEN];
+        rng.fill_bytes(&mut payload[..payload_len]);
+        Self {
+            // quic-go's `MaxAckDelayInclGranularity`
+            max_ack_delay: VarInt(26),
+            active_connection_id_limit: VarInt(4),
+            // quic-go's `MaxDatagramSize`
+            max_datagram_frame_size: self
+                .max_datagram_frame_size
+                .map(|size| size.min(VarInt(16383))),
+            grease_quic_bit: false,
+            min_ack_delay: None,
+            grease_transport_parameter: Some(ReservedTransportParameter {
+                id: VarInt(27 + 31 * u64::from(rng.random::<u8>())),
+                payload,
+                payload_len,
+            }),
+            write_order: Some(write_order),
+            quic_go: true,
+            ..self
         }
     }
 
@@ -369,13 +429,13 @@ impl TransportParameters {
                     }
                 }
                 TransportParameterId::GreaseQuicBit => {
-                    if self.grease_quic_bit {
+                    if self.grease_quic_bit && !self.quic_go {
                         w.write_var(id as u64);
                         w.write_var(0);
                     }
                 }
                 TransportParameterId::MinAckDelayDraft07 => {
-                    if let Some(x) = self.min_ack_delay {
+                    if let (Some(x), false) = (self.min_ack_delay, self.quic_go) {
                         w.write_var(id as u64);
                         w.write_var(x.size() as u64);
                         w.write(x);
@@ -386,7 +446,17 @@ impl TransportParameters {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
                             match id {
                                 $(TransportParameterId::$id => {
-                                    if self.$name.0 != $default {
+                                    let always = self.quic_go && matches!(
+                                        id,
+                                        TransportParameterId::MaxIdleTimeout
+                                            | TransportParameterId::InitialMaxData
+                                            | TransportParameterId::InitialMaxStreamDataBidiLocal
+                                            | TransportParameterId::InitialMaxStreamDataBidiRemote
+                                            | TransportParameterId::InitialMaxStreamDataUni
+                                            | TransportParameterId::InitialMaxStreamsBidi
+                                            | TransportParameterId::InitialMaxStreamsUni
+                                    );
+                                    if always || self.$name.0 != $default {
                                         w.write_var(id as u64);
                                         w.write(VarInt::try_from(self.$name.size()).unwrap());
                                         w.write(self.$name);
@@ -732,6 +802,71 @@ mod test {
     use rand::TryRng;
 
     use super::*;
+
+    #[test]
+    fn quic_go_writes_quic_go_s_parameters() {
+        let mut config = TransportConfig::default();
+        config.quic_go(true);
+        let mut endpoint = EndpointConfig::default();
+        endpoint.max_udp_payload_size(1452).unwrap();
+        endpoint.grease_quic_bit(false);
+        let cid_gen = crate::RandomConnectionIdGenerator::new(0);
+        let mut ids = std::collections::HashSet::new();
+        for i in 0..64 {
+            let server = i % 2 == 1;
+            let mut params = TransportParameters::new(
+                &config,
+                &endpoint,
+                &cid_gen,
+                ConnectionId::new(&[]),
+                None,
+                &mut rand::rng(),
+            );
+            if server {
+                params.stateless_reset_token = Some([7; RESET_TOKEN_SIZE].into());
+                params.original_dst_cid = Some(ConnectionId::new(&[1; 8]));
+            }
+            let mut buf = Vec::new();
+            params.write(&mut buf);
+            let mut reader = &buf[..];
+            let mut seen = Vec::new();
+            while reader.has_remaining() {
+                let id = reader.get_var().unwrap();
+                let len = reader.get_var().unwrap() as usize;
+                let value = &reader[..len];
+                reader.advance(len);
+                if seen.is_empty() {
+                    assert_eq!((id - 27) % 31, 0);
+                    assert!(id <= 27 + 31 * 255 && len < 16);
+                    ids.insert(id);
+                    seen.push(0x1b);
+                    continue;
+                }
+                match id {
+                    0x08 | 0x09 => assert_eq!(value.len(), 2, "{id:#x} written at 100"),
+                    0x0b => assert_eq!(value, [26]),
+                    0x0e => assert_eq!(value, [4]),
+                    0x03 => assert_eq!(value, [0x45, 0xac]),
+                    0x20 => assert_eq!(value, [0x7f, 0xff]),
+                    _ => {}
+                }
+                seen.push(id);
+            }
+            let mut expected = vec![0x1b, 0x05, 0x06, 0x07, 0x04, 0x08, 0x09, 0x01, 0x03, 0x0b];
+            if server {
+                expected.extend([0x02, 0x00]);
+            }
+            expected.extend([0x0e, 0x0f, 0x20]);
+            assert_eq!(seen, expected);
+            assert_eq!(
+                TransportParameters::read(Side::Client, &mut &buf[..])
+                    .unwrap()
+                    .max_ack_delay,
+                VarInt(26)
+            );
+        }
+        assert!(ids.len() > 1, "the reserved ID is random");
+    }
 
     #[test]
     fn coding() {

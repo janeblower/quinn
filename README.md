@@ -14,7 +14,8 @@
 > changes made for [ours](https://github.com/janeblower/ours): receive windows that grow from a
 > smaller start within a shared budget, settable BBR gains, a Chrome-like first flight (initial
 > packet number, CRYPTO scrambling, one packet per datagram, Handshake ACKs alone, packet number
-> length), 32/8 datagrams per send/receive call, path state kept on rebinding of mapped IPv4
+> length), a quic-go-like connection (transport parameters, Initial packets, first connection
+IDs and ACKs as quic-go sends them), 32/8 datagrams per send/receive call, path state kept on rebinding of mapped IPv4
 > addresses and a fix for GSO batches opened by a small datagram. The files changed from upstream
 > are the ones `git diff --stat upstream/0.11.x...ours/0.11.12` lists; they carry these
 > modifications under the original MIT/Apache-2.0 terms. This fork is not published to crates.io

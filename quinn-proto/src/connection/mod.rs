@@ -55,6 +55,7 @@ mod mtud;
 mod pacing;
 
 mod packet_builder;
+mod quic_go;
 use packet_builder::PacketBuilder;
 
 mod packet_crypto;
@@ -133,7 +134,7 @@ use timer::{Timer, TimerTable};
 /// events or timeouts with different instants must not be interleaved.
 pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
-    config: Arc<TransportConfig>,
+    pub(crate) config: Arc<TransportConfig>,
     rng: StdRng,
     crypto: Box<dyn crypto::Session>,
     /// The CID we initially chose, for use during the handshake
@@ -170,7 +171,7 @@ pub struct Connection {
     /// one was received
     retry_src_cid: Option<ConnectionId>,
     events: VecDeque<Event>,
-    endpoint_events: VecDeque<EndpointEventInner>,
+    pub(crate) endpoint_events: VecDeque<EndpointEventInner>,
     /// Whether the spin bit is in use for this connection
     spin_enabled: bool,
     /// The padding of the last datagram, which packet numbers are sized by
@@ -538,6 +539,10 @@ impl Connection {
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
+        // An Initial packet that is to take its datagram's padding, sealed once the datagram is
+        // complete, and whether the client is to drop its Initial keys then
+        let mut held_initial: Option<HeldInitial> = None;
+        let mut discard_initial = false;
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -590,7 +595,10 @@ impl Connection {
             } else {
                 unreachable!("tried to send {:?} packet without keys", space_id)
             };
-            if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
+            if !coalesce
+                || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len
+                || (self.config.quic_go && buf_capacity - buf_end <= QUIC_GO_MIN_COALESCED)
+            {
                 // We need to send 1 more datagram and extend the buffer for that.
 
                 // Is 1 more datagram allowed?
@@ -654,8 +662,12 @@ impl Connection {
 
                 // Finish current packet
                 if let Some(mut builder) = builder_storage.take() {
+                    let mut target = 0;
                     if pad_datagram {
-                        builder.pad_to(min_mtu);
+                        target = min_mtu;
+                        if held_initial.is_none() {
+                            builder.pad_to(min_mtu);
+                        }
                     }
 
                     if num_datagrams > 1 || pad_datagram_to_mtu {
@@ -689,10 +701,19 @@ impl Connection {
 
                         // Pad the current datagram to GSO segment size so it can be included in the
                         // GSO batch.
-                        builder.pad_to(segment_size as u16);
+                        target = target.max(segment_size as u16);
+                        if held_initial.is_none() {
+                            builder.pad_to(segment_size as u16);
+                        }
                     }
 
                     builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if let Some(held) = held_initial.take() {
+                        self.seal_initial(now, held, buf, datagram_start, target);
+                        if mem::take(&mut discard_initial) {
+                            self.discard_space(now, SpaceId::Initial);
+                        }
+                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -767,7 +788,11 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if self.config.quic_go && builder.space == SpaceId::Initial {
+                        held_initial = Some(HeldInitial::hold(builder, sent_frames.take(), buf));
+                    } else {
+                        builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    }
                 }
             }
 
@@ -783,7 +808,10 @@ impl Connection {
             {
                 // A client stops both sending and processing Initial packets when it
                 // sends its first Handshake packet.
-                self.discard_space(now, SpaceId::Initial);
+                match held_initial {
+                    Some(_) => discard_initial = true,
+                    None => self.discard_space(now, SpaceId::Initial),
+                }
             }
             if let Some(ref mut prev) = self.prev_crypto {
                 prev.update_unacked = false;
@@ -827,6 +855,7 @@ impl Connection {
                         buf,
                         &mut self.stats,
                         builder.max_size - frame::ConnectionClose::SIZE_BOUND,
+                        space_id == SpaceId::Data || !self.config.quic_go,
                     );
                 }
 
@@ -872,7 +901,7 @@ impl Connection {
 
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
-            if space_id == SpaceId::Data && num_datagrams == 1 {
+            if space_id == SpaceId::Data && num_datagrams == 1 && held_initial.is_none() {
                 if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
@@ -939,8 +968,9 @@ impl Connection {
 
         // Finish the last packet
         if let Some(mut builder) = builder_storage {
+            let mut target = 0;
             if pad_datagram {
-                builder.pad_to(min_mtu);
+                target = min_mtu;
             }
 
             // If this datagram is a loss probe and `segment_size` is larger than `min_mtu`,
@@ -949,11 +979,20 @@ impl Connection {
             // Loss probes are the only packets for which we might grow `buf_capacity`
             // by less than `segment_size`.
             if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
-                builder.pad_to(segment_size as u16);
+                target = target.max(segment_size as u16);
+            }
+            if held_initial.is_none() && target > 0 {
+                builder.pad_to(target);
             }
 
             let last_packet_number = builder.exact_number;
             builder.finish_and_track(now, self, sent_frames, buf);
+            if let Some(held) = held_initial.take() {
+                self.seal_initial(now, held, buf, datagram_start, target);
+                if discard_initial {
+                    self.discard_space(now, SpaceId::Initial);
+                }
+            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -3087,6 +3126,10 @@ impl Connection {
         }
 
         let space = &mut self.spaces[SpaceId::Data];
+        // quic-go acknowledges the first ack-eliciting packet at once.
+        if self.config.quic_go && ack_eliciting && space.pending_acks.none_ack_eliciting() {
+            space.pending_acks.set_immediate_ack_required();
+        }
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
@@ -3272,6 +3315,7 @@ impl Connection {
                 buf,
                 &mut self.stats,
                 max_size,
+                space_id == SpaceId::Data || !self.config.quic_go,
             );
         }
 
@@ -3363,6 +3407,33 @@ impl Connection {
                     sent.retransmits.get_or_create().crypto.push_back(frame);
                 }
                 split_hello = true;
+            }
+        }
+
+        // The second half of the server name goes last, as quic-go sends it.
+        if space_id == SpaceId::Initial && self.side.is_client() && self.config.quic_go {
+            if let [hello] = space.pending.crypto.make_contiguous() {
+                if let Some((start, end)) = (hello.offset == 0)
+                    .then(|| quic_go::cut(&hello.data))
+                    .flatten()
+                {
+                    let mut head = space.pending.crypto.pop_front().unwrap();
+                    let mut name = head.data.split_off(start);
+                    let tail = name.split_off(end - start);
+                    let parts = [
+                        head,
+                        frame::Crypto {
+                            offset: end as u64,
+                            data: tail,
+                        },
+                        frame::Crypto {
+                            offset: start as u64,
+                            data: name,
+                        },
+                    ];
+                    let parts = parts.into_iter().filter(|part| !part.data.is_empty());
+                    space.pending.crypto.extend(parts);
+                }
             }
         }
 
@@ -3539,6 +3610,7 @@ impl Connection {
                 buf,
                 &mut self.stats,
                 max_size,
+                space_id == SpaceId::Data || !self.config.quic_go,
             );
         }
 
@@ -3560,6 +3632,8 @@ impl Connection {
         buf: &mut Vec<u8>,
         stats: &mut ConnectionStats,
         max_size: usize,
+        // quic-go acknowledges Initial and Handshake packets with no delay given
+        delayed: bool,
     ) {
         debug_assert!(!space.pending_acks.ranges().is_empty());
 
@@ -3571,7 +3645,10 @@ impl Connection {
             None
         };
 
-        let delay_micros = space.pending_acks.ack_delay(now).as_micros() as u64;
+        let delay_micros = match delayed {
+            true => space.pending_acks.ack_delay(now).as_micros() as u64,
+            false => 0,
+        };
 
         // TODO: This should come from `TransportConfig` if that gets configurable.
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
@@ -3871,13 +3948,42 @@ impl Connection {
     /// frames. Changes if the length of the remote connection ID changes, which is expected to be
     /// rare. If `pn` is specified, may additionally change unpredictably due to variations in
     /// latency and packet loss.
+    /// Seals a held Initial packet with the padding that takes its datagram, which starts at
+    /// `datagram_start` and ends at the end of `buf`, to `target` bytes
+    fn seal_initial(
+        &mut self,
+        now: Instant,
+        held: HeldInitial,
+        buf: &mut Vec<u8>,
+        datagram_start: usize,
+        target: u16,
+    ) {
+        let HeldInitial {
+            mut builder,
+            sent,
+            end,
+            reserved,
+        } = held;
+        let rest = buf.split_off(end + reserved);
+        buf.truncate(end);
+        let short =
+            usize::from(target).saturating_sub(end + reserved + rest.len() - datagram_start);
+        builder.min_size = builder.min_size.max(end) + short;
+        builder.finish_and_track(now, self, sent, buf);
+        debug_assert_eq!(buf.len(), end + reserved + short);
+        buf.extend_from_slice(&rest);
+    }
+
     fn predict_1rtt_overhead(&self, pn: Option<u64>) -> usize {
         let pn_len = match pn {
-            Some(pn) => PacketNumber::new(
-                pn,
-                self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0),
-            )
-            .len(),
+            Some(pn) => {
+                let largest_acked = self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0);
+                match self.config.quic_go {
+                    true => PacketNumber::new_quic_go(pn, largest_acked),
+                    false => PacketNumber::new(pn, largest_acked),
+                }
+                .len()
+            }
             // Upper bound
             None => 4,
         };
@@ -4032,6 +4138,32 @@ impl SideArgs {
         }
     }
 }
+
+/// An Initial packet left open while the rest of its datagram is built: its frames end at `end`,
+/// and `reserved` bytes after them stand for its minimum padding and its tag
+struct HeldInitial {
+    builder: PacketBuilder,
+    sent: Option<SentFrames>,
+    end: usize,
+    reserved: usize,
+}
+
+impl HeldInitial {
+    fn hold(builder: PacketBuilder, sent: Option<SentFrames>, buf: &mut Vec<u8>) -> Self {
+        let end = buf.len();
+        let reserved = builder.min_size.saturating_sub(end) + builder.tag_len;
+        buf.resize(end + reserved, 0);
+        Self {
+            builder,
+            sent,
+            end,
+            reserved,
+        }
+    }
+}
+
+/// quic-go's `MinCoalescedPacketSize`: no packet joins a datagram with this much room or less
+const QUIC_GO_MIN_COALESCED: usize = 128;
 
 /// Reasons why a connection might be lost
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

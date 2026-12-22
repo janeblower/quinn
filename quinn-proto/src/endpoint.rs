@@ -813,6 +813,21 @@ impl Endpoint {
             conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
         }
 
+        // quic-go hands out its first connection IDs with its handshake.
+        if conn.config.quic_go {
+            let events: Vec<_> = std::iter::from_fn(|| conn.poll_endpoint_events()).collect();
+            for event in events {
+                match event.0 {
+                    EndpointEventInner::NeedIdentifiers(..) => {
+                        if let Some(event) = self.handle_event(ch, event) {
+                            conn.handle_event(event);
+                        }
+                    }
+                    _ => conn.endpoint_events.push_back(event.0),
+                }
+            }
+        }
+
         Ok((ch, conn))
     }
 

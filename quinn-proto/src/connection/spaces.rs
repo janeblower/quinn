@@ -663,6 +663,11 @@ impl PendingAcks {
         self.reordering_threshold = frame.reordering_threshold.into_inner();
     }
 
+    /// Whether no ack-eliciting packet has come yet
+    pub(super) fn none_ack_eliciting(&self) -> bool {
+        self.largest_ack_eliciting_packet.is_none()
+    }
+
     pub(super) fn set_immediate_ack_required(&mut self) {
         self.immediate_ack_required = true;
     }
